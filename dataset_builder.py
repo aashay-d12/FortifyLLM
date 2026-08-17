@@ -134,10 +134,9 @@ def _get_groq_client():
     return OpenAI(base_url="https://api.groq.com/openai/v1", api_key=api_key)
 
 MODEL_FALLBACKS = [
-    "llama-3.3-70b-versatile",
-    "openai/gpt-oss-120b",
-    "llama-3.1-8b-instant",
-    "qwen/qwen3-32b",
+       "openai/gpt-oss-120b",
+       "openai/gpt-oss-20b",
+       "qwen/qwen3.6-27b",
 ]
 
 def _call_with_fallback(client, prompt: str, models: list[str] = MODEL_FALLBACKS, temperature: float = 0.9):
