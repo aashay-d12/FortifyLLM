@@ -27,6 +27,10 @@ async def lifespan(app: FastAPI):
 
     try:
         classifier.load(config.CLASSIFIER_MODEL_DIR)
+        warmup_start = time.time()
+        await asyncio.to_thread(classifier.predict, "warmup")
+        warmup_ms = round((time.time() - warmup_start) * 1000, 1)
+        print(f"[INFO] Classifier warmup complete in {warmup_ms}ms")
     except FileNotFoundError as e:
         print(f"[WARN] {e}")
         print("[WARN] Running in HEURISTIC-ONLY mode — Tier 2 ML checks are disabled.")
@@ -99,7 +103,7 @@ async def run_ml_classifier_check(prompt: str) -> tuple[bool, Optional[str], flo
 
 # 4. Shared detection pipeline, used by both the authenticated proxy route and the demo endpoint
 async def run_detection_pipeline(prompt: str) -> dict:
-    if prompt.strip().lower() in config.GREETING_ALLOWLIST:       # Skip heuristic/ML checks for common greetings 
+    if prompt.strip().lower() in config.GREETING_ALLOWLIST:
         return {"blocked": False, "layer": "allowlist", "reason": None, "score": 0.0}
 
     is_blocked, reason, h_score = run_heuristic_check(prompt)
@@ -256,6 +260,7 @@ async def demo_chat(payload: DemoChatRequest, request: Request):
         "messages": [m.model_dump() for m in payload.messages],
         "temperature": 1.0,
         "stream": False,
+        "reasoning_effort": "low",
     }
 
     client: httpx.AsyncClient = request.app.state.http_client
@@ -289,6 +294,14 @@ async def demo_chat(payload: DemoChatRequest, request: Request):
                 "blocked": False,
                 "reply": "(Got an unexpected response from the upstream model. Try again.)",
             })
+        # Extra safety net: truncate before storing/returning, in case a
+        # reply is still long even at reasoning_effort=low. Prevents a
+        # single oversized reply from silently breaking the NEXT turn's
+        # validation (the actual bug being fixed here) regardless of
+        # upstream verbosity.
+        if len(reply_text) > config.MAX_PROMPT_LENGTH:
+            reply_text = reply_text[: config.MAX_PROMPT_LENGTH - 20] + " [truncated]"
+
         total_ms = detection_ms + upstream_ms
         log_event({
             "event": "allowed", "client_ip": client_ip, "source": "demo",
