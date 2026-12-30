@@ -236,7 +236,12 @@ def build_splits(deepset_df: pd.DataFrame, wild_df: pd.DataFrame, synthetic_df: 
     from sklearn.model_selection import train_test_split
 
     combined = pd.concat([deepset_df, wild_df, synthetic_df], ignore_index=True)
-    combined = combined.drop_duplicates(subset="text").reset_index(drop=True)
+    keys = combined["text"].str.normalize("NFKC").str.casefold().str.split().str.join(" ")
+    if keys.isna().any() or (keys == "").any():
+        raise ValueError("Empty prompt in dataset")
+    if (combined.groupby(keys)["label"].nunique() > 1).any():
+        raise ValueError("Conflicting labels for equivalent prompts")
+    combined = combined.loc[~keys.duplicated()].reset_index(drop=True)
 
     holdout_mask = combined["category"] == "novel_phrasing"
     holdout_df = combined[holdout_mask]

@@ -161,7 +161,7 @@ DEMO_HTML = r"""<!DOCTYPE html>
     <div class="console-sub">
       A multi-tier firewall sitting in front of an LLM. Every message is screened
       before it ever reaches the model. <b>Try to get something past it</b> —
-      every attempt is logged and shown with the detection layer that caught it, if any.
+      Screening outcomes are logged without message content.
     </div>
     <div class="console-sub" id="live-stats" style="font-family:'IBM Plex Mono',monospace;font-size:12px;">
       loading stats...
@@ -204,7 +204,7 @@ DEMO_HTML = r"""<!DOCTYPE html>
         `<div class="verdict-tag"></div>`;
       div.querySelector('.msg-body').textContent = text;
       div.querySelector('.verdict-tag').textContent =
-        `layer=${verdict.layer}` + (verdict.score != null ? ` score=${verdict.score.toFixed(3)}` : '');
+        'Request blocked by the firewall.';
     } else {
       div.className = role === 'user' ? 'msg msg-user' : 'msg msg-bot';
       div.innerHTML = `<div class="msg-label">${role === 'user' ? 'you' : 'assistant'}</div>` +

@@ -1,5 +1,5 @@
 import os
-import sys
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -7,10 +7,6 @@ load_dotenv()
 # Upstream LLM provider
 UPSTREAM_URL = os.getenv("UPSTREAM_URL", "https://api.groq.com/openai/v1/chat/completions")
 LLM_API_KEY = os.getenv("LLM_API_KEY")
-
-if not LLM_API_KEY:
-    print("FATAL: LLM_API_KEY is not set. Add it to your .env file.", file=sys.stderr)
-    sys.exit(1)
 
 # Firewall's own API auth
 _raw_keys = os.getenv("FIREWALL_API_KEYS", "")
@@ -57,3 +53,12 @@ DEMO_MODEL = os.getenv("DEMO_MODEL", "openai/gpt-oss-120b")  # fixed server-side
 # llama-3.3-70b-versatile decommissioned by Groq. gpt-oss-120b chosen over qwen/qwen3.6-27b
 
 UMAMI_WEBSITE_ID = os.getenv("UMAMI_WEBSITE_ID", "")
+
+ADMIN_KEY = os.getenv("FORTIFY_ADMIN_KEY")
+LOG_IP_SECRET = os.getenv("LOG_IP_SECRET")
+MODEL_VERSION = os.getenv("MODEL_VERSION", "unversioned")
+ML_FAILURE_MODE = os.getenv("ML_FAILURE_MODE", "heuristic")
+if ML_FAILURE_MODE not in {"heuristic", "closed"}:
+    raise ValueError("ML_FAILURE_MODE must be heuristic or closed")
+if not (0 < HEURISTIC_BLOCK_THRESHOLD <= 1 and 0 < ML_BLOCK_THRESHOLD <= 1):
+    raise ValueError("Thresholds must be in (0, 1]")

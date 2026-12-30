@@ -13,3 +13,7 @@ venv/
 .venv/
 
 logs/*.jsonl
+/results/
+.coverage
+.ruff_cache/
+models/classifier/

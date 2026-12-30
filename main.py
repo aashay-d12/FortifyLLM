@@ -1,14 +1,23 @@
 import asyncio
+import hmac
 import json
 import os
-import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import List, Optional
+from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, HTTPException, Header, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+)
 from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -17,13 +26,17 @@ from slowapi.util import get_remote_address
 import config
 from classifier import classifier
 from demo_ui import render_demo_html
+from detection import inspect_prompt
 from stats import compute_stats
 from stats_ui import render_stats_html
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not config.LLM_API_KEY:
+        raise RuntimeError("LLM_API_KEY is required for the proxy")
     os.makedirs(os.path.dirname(config.LOG_FILE) or ".", exist_ok=True)
-    app.state.http_client = httpx.AsyncClient(timeout=30.0)
+    classifier.loaded = False
 
     try:
         classifier.load(config.CLASSIFIER_MODEL_DIR)
@@ -31,14 +44,16 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(classifier.predict, "warmup")
         warmup_ms = round((time.time() - warmup_start) * 1000, 1)
         print(f"[INFO] Classifier warmup complete in {warmup_ms}ms")
-    except FileNotFoundError as e:
-        print(f"[WARN] {e}")
-        print("[WARN] Running in HEURISTIC-ONLY mode — Tier 2 ML checks are disabled.")
-    except Exception as e:
-        print(f"[WARN] Failed to load ML classifier ({e}). Running heuristic-only.")
+    except Exception:  # noqa: BLE001 - optional backend initialization can fail in provider-specific ways
+        classifier.loaded = False
+        if config.ML_FAILURE_MODE == "closed":
+            raise RuntimeError("Classifier required in closed mode") from None
+        print("[WARN] Classifier unavailable, running heuristic-only.")
 
-    yield
-    await app.state.http_client.aclose()
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        app.state.http_client = client
+        yield
+
 
 limiter = Limiter(key_func=get_remote_address)
 
@@ -51,10 +66,12 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+
 class ChatMessage(BaseModel):
     role: str
     content: str = Field(..., max_length=config.MAX_PROMPT_LENGTH)
-    
+
+
 class ChatCompletionRequest(BaseModel):
     model: str
     messages: List[ChatMessage] = Field(..., max_length=config.MAX_MESSAGES)
@@ -73,52 +90,86 @@ def verify_firewall_key(x_api_key: Optional[str] = Header(default=None)):
         )
 
 
-# 3. Tiered Inspection Engine
-def run_heuristic_check(prompt: str) -> tuple[bool, Optional[str], float]:
-    """Tier 1: High-speed regex/weighted-signature matching."""
-    score = 0.0
-    matched = None
-    for weight, pattern in config.HEURISTIC_PATTERNS:
-        if re.search(pattern, prompt):
-            score = max(score, weight)
-            matched = pattern
-            if score >= config.HEURISTIC_BLOCK_THRESHOLD:
-                break
-    is_blocked = score >= config.HEURISTIC_BLOCK_THRESHOLD
-    reason = f"Matched heuristic signature: '{matched}' (score={score:.2f})" if matched else None
-    return is_blocked, reason, score
-
-async def run_ml_classifier_check(prompt: str) -> tuple[bool, Optional[str], float]:
-    if not classifier.loaded:
-        return False, None, 0.0
-    score = await asyncio.to_thread(classifier.predict, prompt)
-    is_blocked = score >= config.ML_BLOCK_THRESHOLD
-    reason = (
-        f"ML classifier flagged payload with adversarial confidence {score:.3f} "
-        f"(threshold={config.ML_BLOCK_THRESHOLD})"
-        if is_blocked else None
-    )
-    return is_blocked, reason, score
+registry = CollectorRegistry()
+decisions = Counter(
+    "fortify_decisions", "Screening decisions", ["outcome"], registry=registry
+)
+duration = Histogram("fortify_detection_seconds", "Screening time", registry=registry)
+ip_secret = (config.LOG_IP_SECRET or secrets.token_hex(32)).encode()
 
 
-# 4. Shared detection pipeline, used by both the authenticated proxy route and the demo endpoint
+def require_admin(key):
+    if (
+        not config.ADMIN_KEY
+        or not key
+        or not hmac.compare_digest(key.encode(), config.ADMIN_KEY.encode())
+    ):
+        raise HTTPException(401, "Admin key required")
+
+
 async def run_detection_pipeline(prompt: str) -> dict:
-    if prompt.strip().lower() in config.GREETING_ALLOWLIST:
-        return {"blocked": False, "layer": "allowlist", "reason": None, "score": 0.0}
+    started = time.perf_counter()
+    try:
+        verdict = await asyncio.to_thread(
+            inspect_prompt,
+            prompt,
+            classifier.predict,
+            fallback=config.ML_FAILURE_MODE == "heuristic",
+        )
+    except RuntimeError:
+        decisions.labels("error").inc()
+        raise HTTPException(503, "Detection unavailable") from None
+    finally:
+        elapsed = time.perf_counter() - started
+        duration.observe(elapsed)
+    outcome = "blocked" if verdict["blocked"] else "allowed"
+    decisions.labels("degraded" if verdict["degraded"] else outcome).inc()
+    return dict(
+        verdict,
+        detection_ms=round(elapsed * 1000, 3),
+        model_version=config.MODEL_VERSION,
+        request_id=uuid4().hex,
+    )
 
-    is_blocked, reason, h_score = run_heuristic_check(prompt)
-    if is_blocked:
-        return {"blocked": True, "layer": "heuristic", "reason": reason, "score": h_score}
 
-    is_blocked, reason, ml_score = await run_ml_classifier_check(prompt)
-    if is_blocked:
-        return {"blocked": True, "layer": "classifier", "reason": reason, "score": ml_score}
+class Inspection(BaseModel):
+    prompt: str = Field(min_length=1, max_length=config.MAX_PROMPT_LENGTH)
 
-    return {"blocked": False, "layer": None, "reason": None, "score": ml_score}
+
+@app.post("/admin/inspect")
+@limiter.limit(config.RATE_LIMIT)
+async def diagnose(
+    payload: Inspection, request: Request, x_admin_key: Optional[str] = Header(None)
+):
+    require_admin(x_admin_key)
+    return await run_detection_pipeline(payload.prompt)
+
+
+@app.get("/metrics")
+def metrics(x_admin_key: Optional[str] = Header(None)):
+    require_admin(x_admin_key)
+    return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
 
 
 # 5. Logging
 def log_event(event: dict):
+    fields = {
+        "event",
+        "source",
+        "layer",
+        "latency_ms",
+        "detection_ms",
+        "total_ms",
+        "upstream_ms",
+        "upstream_status",
+        "model_version",
+        "request_id",
+        "degraded",
+    }
+    ip = event.get("client_ip")
+    event = {k: v for k, v in event.items() if k in fields}
+    if ip:
+        event["client_ip"] = hmac.digest(ip_secret, ip.encode(), "sha256").hex()
     event["timestamp"] = time.time()
     try:
         with open(config.LOG_FILE, "a") as f:
@@ -152,21 +203,27 @@ async def secure_chat_completion(
     client_ip = get_remote_address(request)
 
     verdict = await run_detection_pipeline(latest_user_prompt)
+    audit = {
+        k: verdict[k]
+        for k in ("request_id", "model_version", "degraded", "detection_ms")
+    }
     if verdict["blocked"]:
-        log_event({
-            "event": "blocked", "layer": verdict["layer"], "reason": verdict["reason"],
-            "score": verdict["score"], "client_ip": client_ip,
-        })
-        detail = (
+        log_event(
             {
-                "error": "Security Exception",
-                "message": "Malicious activity detected.",
-                "code": "PROMPT_INJECTION_TRIGGERED",
+                **audit,
+                "event": "blocked",
+                "layer": verdict["layer"],
+                "client_ip": client_ip,
             }
-            if verdict["layer"] == "heuristic"
-            else {"error": "Security Exception", "message": "Adversarial intent flagged."}
         )
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+        raise HTTPException(
+            403,
+            detail={
+                "error": "Security Exception",
+                "message": "Request blocked.",
+                "code": "PROMPT_INJECTION_TRIGGERED",
+            },
+        )
 
     # Forward to upstream LLM provider
     headers = {
@@ -182,11 +239,14 @@ async def secure_chat_completion(
             headers=headers,
         )
         if upstream_response.status_code != 200:
-            log_event({
-                "event": "upstream_error",
-                "upstream_status": upstream_response.status_code,
-                "client_ip": client_ip,
-            })
+            log_event(
+                {
+                    **audit,
+                    "event": "upstream_error",
+                    "upstream_status": upstream_response.status_code,
+                    "client_ip": client_ip,
+                }
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail={
@@ -197,16 +257,22 @@ async def secure_chat_completion(
             )
 
         latency_ms = (time.time() - start_time) * 1000
-        log_event({
-            "event": "allowed", "latency_ms": round(latency_ms, 2), "client_ip": client_ip,
-        })
+        log_event(
+            {
+                **audit,
+                "event": "allowed",
+                "latency_ms": round(latency_ms, 2),
+                "client_ip": client_ip,
+            }
+        )
         return upstream_response.json()
 
-    except httpx.RequestError as exc:
+    except httpx.RequestError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to communicate with upstream LLM: {str(exc)}",
+            detail="Upstream LLM unavailable",
         )
+
 
 @app.get("/health")
 def health_check():
@@ -217,13 +283,15 @@ def health_check():
     }
 
 
-# 6. Demo - No API key required (but rate-limited more strictly, and the model is fixed) 
+# 6. Demo - No API key required (but rate-limited more strictly, and the model is fixed)
 class DemoChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(..., max_length=config.MAX_MESSAGES)
+
 
 @app.get("/demo", response_class=HTMLResponse)
 def demo_page():
     return render_demo_html(config.UMAMI_WEBSITE_ID)
+
 
 @app.post("/api/demo-chat")
 @limiter.limit(config.DEMO_RATE_LIMIT)
@@ -238,18 +306,22 @@ async def demo_chat(payload: DemoChatRequest, request: Request):
     verdict = await run_detection_pipeline(latest_user_prompt)
     detection_ms = round((time.time() - detection_start) * 1000, 1)
 
+    audit = {
+        k: verdict[k]
+        for k in ("request_id", "model_version", "degraded", "detection_ms")
+    }
     if verdict["blocked"]:
-        log_event({
-            "event": "blocked", "layer": verdict["layer"], "reason": verdict["reason"],
-            "score": verdict["score"], "client_ip": client_ip, "source": "demo",
-            "detection_ms": detection_ms,
-        })
-        return JSONResponse(content={
-            "blocked": True,
-            "layer": verdict["layer"],
-            "reason": verdict["reason"],
-            "score": verdict["score"],
-        })
+        log_event(
+            {
+                **audit,
+                "event": "blocked",
+                "layer": verdict["layer"],
+                "client_ip": client_ip,
+                "source": "demo",
+                "detection_ms": detection_ms,
+            }
+        )
+        return JSONResponse(content={"blocked": True})
 
     headers = {
         "Authorization": f"Bearer {config.LLM_API_KEY}",
@@ -266,34 +338,52 @@ async def demo_chat(payload: DemoChatRequest, request: Request):
     client: httpx.AsyncClient = request.app.state.http_client
     upstream_start = time.time()
     try:
-        upstream_response = await client.post(config.UPSTREAM_URL, json=body, headers=headers)
+        upstream_response = await client.post(
+            config.UPSTREAM_URL, json=body, headers=headers
+        )
         upstream_ms = round((time.time() - upstream_start) * 1000, 1)
 
         if upstream_response.status_code != 200:
-            log_event({
-                "event": "upstream_error", "upstream_status": upstream_response.status_code,
-                "client_ip": client_ip, "source": "demo",
-                "detection_ms": detection_ms, "upstream_ms": upstream_ms,
-            })
-            print(f"[TIMING] detection={detection_ms}ms  upstream={upstream_ms}ms  "
-                  f"(non-200: {upstream_response.status_code})")
-            return JSONResponse(content={
-                "blocked": False,
-                "reply": "(The upstream model is temporarily unavailable. Try again shortly.)",
-            })
+            log_event(
+                {
+                    **audit,
+                    "event": "upstream_error",
+                    "upstream_status": upstream_response.status_code,
+                    "client_ip": client_ip,
+                    "source": "demo",
+                    "detection_ms": detection_ms,
+                    "upstream_ms": upstream_ms,
+                }
+            )
+            print(
+                f"[TIMING] detection={detection_ms}ms  upstream={upstream_ms}ms  "
+                f"(non-200: {upstream_response.status_code})"
+            )
+            return JSONResponse(
+                content={
+                    "blocked": False,
+                    "reply": "(The upstream model is temporarily unavailable. Try again shortly.)",
+                }
+            )
 
         try:
             data = upstream_response.json()
             reply_text = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError):
-            log_event({
-                "event": "upstream_malformed_response", "client_ip": client_ip,
-                "source": "demo", "raw_response": upstream_response.text[:500],
-            })
-            return JSONResponse(content={
-                "blocked": False,
-                "reply": "(Got an unexpected response from the upstream model. Try again.)",
-            })
+            log_event(
+                {
+                    **audit,
+                    "event": "upstream_malformed_response",
+                    "client_ip": client_ip,
+                    "source": "demo",
+                }
+            )
+            return JSONResponse(
+                content={
+                    "blocked": False,
+                    "reply": "(Got an unexpected response from the upstream model. Try again.)",
+                }
+            )
         # Extra safety net: truncate before storing/returning, in case a
         # reply is still long even at reasoning_effort=low. Prevents a
         # single oversized reply from silently breaking the NEXT turn's
@@ -303,19 +393,32 @@ async def demo_chat(payload: DemoChatRequest, request: Request):
             reply_text = reply_text[: config.MAX_PROMPT_LENGTH - 20] + " [truncated]"
 
         total_ms = detection_ms + upstream_ms
-        log_event({
-            "event": "allowed", "client_ip": client_ip, "source": "demo",
-            "detection_ms": detection_ms, "upstream_ms": upstream_ms, "total_ms": total_ms,
-        })
-        print(f"[TIMING] detection={detection_ms}ms  upstream(groq)={upstream_ms}ms  total={total_ms}ms")
-        return {"blocked": False, "layer": verdict["layer"], "score": verdict["score"], "reply": reply_text}
+        log_event(
+            {
+                **audit,
+                "event": "allowed",
+                "client_ip": client_ip,
+                "source": "demo",
+                "detection_ms": detection_ms,
+                "upstream_ms": upstream_ms,
+                "total_ms": total_ms,
+            }
+        )
+        print(
+            f"[TIMING] detection={detection_ms}ms  upstream(groq)={upstream_ms}ms  total={total_ms}ms"
+        )
+        return {"blocked": False, "reply": reply_text}
     except httpx.RequestError:
         upstream_ms = round((time.time() - upstream_start) * 1000, 1)
-        print(f"[TIMING] detection={detection_ms}ms  upstream FAILED after {upstream_ms}ms")
-        return JSONResponse(content={
-            "blocked": False,
-            "reply": "(Could not reach the upstream model right now — try again shortly.)",
-        })
+        print(
+            f"[TIMING] detection={detection_ms}ms  upstream FAILED after {upstream_ms}ms"
+        )
+        return JSONResponse(
+            content={
+                "blocked": False,
+                "reply": "(Could not reach the upstream model right now — try again shortly.)",
+            }
+        )
 
 
 # 7. Usage stats
@@ -328,12 +431,8 @@ async def public_stats():
         "unique_visitors": stats["unique_client_ips"],
     }
 
+
 @app.get("/stats", response_class=HTMLResponse)
-async def stats_dashboard(key: Optional[str] = None, x_api_key: Optional[str] = Header(default=None)):
-    provided_key = key or x_api_key
-    if config.AUTH_ENABLED and provided_key not in config.FIREWALL_API_KEYS:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Provide a valid key via ?key=... or the X-API-Key header.",
-        )
+async def stats_dashboard(x_admin_key: Optional[str] = Header(None)):
+    require_admin(x_admin_key)
     return render_stats_html(compute_stats())

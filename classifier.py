@@ -10,11 +10,14 @@ class MLClassifier:
         self.device = None
         self.loaded = False
 
-    def load(self, model_dir: str):
+    def load(self, model_dir: str, device="auto", precision="fp32"):
+        self.loaded = False
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+        if precision == "fp16" and self.device != "cuda":
+            raise ValueError("FP16 requires CUDA")
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
             self.model = AutoModelForSequenceClassification.from_pretrained(model_dir)
@@ -28,6 +31,8 @@ class MLClassifier:
             )
 
         self.model.to(self.device)
+        if precision == "fp16":
+            self.model.half()
         self.model.eval()
         self.loaded = True
         print(f"[INFO] ML classifier loaded from '{model_dir}' on device={self.device}")

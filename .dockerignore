@@ -1,0 +1,9 @@
+**
+!requirements-api.txt
+!main.py
+!config.py
+!classifier.py
+!detection.py
+!demo_ui.py
+!stats.py
+!stats_ui.py
